@@ -1,0 +1,24 @@
+{
+  "name": "wechat-article-publisher",
+  "version": "1.0.0",
+  "description": "公众号爆款文章一键发布工具",
+  "main": "wechat-publisher.js",
+  "scripts": {
+    "start": "node wechat-publisher.js",
+    "test": "node test.js"
+  },
+  "keywords": [
+    "wechat",
+    "公众号",
+    "markdown",
+    "publisher"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "marked": "^9.1.0",
+    "juice": "^10.0.0",
+    "highlight.js": "^11.9.0",
+    "qiniu": "^7.12.0"
+  }
+}
