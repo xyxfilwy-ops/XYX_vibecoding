@@ -1,6 +1,7 @@
 /**
  * AI配图生成模块
  * 使用云雾AI (Gemini 3 Pro Image Preview) 生成贴合文章内容的信息图
+ * 支持占位符识别和自动均匀分布
  */
 
 const https = require("https");
@@ -112,10 +113,156 @@ async function callGeminiImageAPI(prompt, retries = 2) {
 }
 
 /**
+ * 解析文章中的占位符
+ * @param {string} markdown - Markdown文章内容
+ * @returns {Array<{index: number, lineNumber: number, description: string}>} - 占位符信息列表
+ */
+function parsePlaceholders(markdown) {
+  const placeholders = [];
+  const lines = markdown.split("\n");
+
+  // 匹配占位符格式: <!-- IMAGE_PLACEHOLDER_N: 描述 -->
+  const placeholderRegex = /<!--\s*IMAGE_PLACEHOLDER_(\d+):\s*(.+?)\s*-->/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(placeholderRegex);
+    if (match) {
+      placeholders.push({
+        index: parseInt(match[1]),
+        lineNumber: i,
+        description: match[2].trim(),
+        originalLine: lines[i],
+      });
+    }
+  }
+
+  // 按索引排序
+  placeholders.sort((a, b) => a.index - b.index);
+
+  return placeholders;
+}
+
+/**
+ * 计算均匀分布的插入位置
+ * @param {string} markdown - Markdown文章内容
+ * @param {number} imageCount - 配图数量
+ * @returns {Array<{lineNumber: number, context: string}>} - 插入位置列表
+ */
+function calculateEvenDistribution(markdown, imageCount = 3) {
+  const lines = markdown.split("\n");
+  const positions = [];
+
+  // 提取所有二级标题的位置
+  const h2Positions = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].match(/^##\s+/)) {
+      h2Positions.push({
+        lineNumber: i,
+        title: lines[i].replace(/^##\s+/, "").trim(),
+      });
+    }
+  }
+
+  const h2Count = h2Positions.length;
+
+  if (h2Count >= imageCount) {
+    // 有足够的副标题，按间隔分布
+    const interval = Math.floor(h2Count / imageCount);
+
+    for (let i = 0; i < imageCount; i++) {
+      // 计算位置：在第 (interval * (i+1)) 个副标题后，但不超过总数
+      let targetIndex = Math.min(interval * (i + 1) - 1, h2Count - 1);
+      // 确保不重复且递增
+      if (i > 0 && positions.length > 0) {
+        const lastPos = positions[positions.length - 1];
+        const lastH2Index = h2Positions.findIndex(h => h.lineNumber === lastPos.lineNumber);
+        if (targetIndex <= lastH2Index) {
+          targetIndex = Math.min(lastH2Index + 1, h2Count - 1);
+        }
+      }
+
+      const h2 = h2Positions[targetIndex];
+      // 找到该副标题后的下一个段落结束位置
+      let insertLine = h2.lineNumber + 1;
+      // 跳过紧跟的空行和段落，找到合适的插入点
+      while (insertLine < lines.length - 1 && lines[insertLine].trim() !== "") {
+        insertLine++;
+      }
+
+      positions.push({
+        lineNumber: insertLine,
+        context: h2.title,
+        afterH2Index: targetIndex,
+      });
+    }
+  } else if (h2Count > 0) {
+    // 副标题不足，尽量均匀分布
+    // 先用掉所有副标题位置
+    for (let i = 0; i < Math.min(imageCount, h2Count); i++) {
+      const h2 = h2Positions[i];
+      let insertLine = h2.lineNumber + 1;
+      while (insertLine < lines.length - 1 && lines[insertLine].trim() !== "") {
+        insertLine++;
+      }
+      positions.push({
+        lineNumber: insertLine,
+        context: h2.title,
+        afterH2Index: i,
+      });
+    }
+
+    // 如果还需要更多位置，按文章长度等分
+    if (positions.length < imageCount) {
+      const remaining = imageCount - positions.length;
+      const totalLines = lines.length;
+      const usedLines = positions.map(p => p.lineNumber);
+
+      for (let i = 0; i < remaining; i++) {
+        const targetLine = Math.floor((totalLines / (remaining + 1)) * (i + 1));
+        // 找到最近的段落结尾
+        let insertLine = targetLine;
+        while (insertLine < totalLines - 1 && lines[insertLine].trim() !== "" && !usedLines.includes(insertLine)) {
+          insertLine++;
+        }
+        if (!usedLines.includes(insertLine)) {
+          positions.push({
+            lineNumber: insertLine,
+            context: `文章第${Math.floor((insertLine / totalLines) * 100)}%位置`,
+            afterH2Index: -1,
+          });
+        }
+      }
+    }
+  } else {
+    // 没有副标题，按文章长度三等分
+    const totalLines = lines.length;
+    for (let i = 0; i < imageCount; i++) {
+      const targetLine = Math.floor((totalLines / (imageCount + 1)) * (i + 1));
+      // 找到最近的段落结尾（空行）
+      let insertLine = targetLine;
+      while (insertLine < totalLines - 1 && lines[insertLine].trim() !== "") {
+        insertLine++;
+      }
+      positions.push({
+        lineNumber: insertLine,
+        context: `文章第${Math.floor((insertLine / totalLines) * 100)}%位置`,
+        afterH2Index: -1,
+      });
+    }
+  }
+
+  // 按行号排序
+  positions.sort((a, b) => a.lineNumber - b.lineNumber);
+
+  return positions;
+}
+
+/**
  * 分析文章内容，提取配图主题
+ * 优先使用占位符，否则自动计算均匀分布位置
  * @param {string} markdown - Markdown文章内容
  * @param {number} maxImages - 最大配图数量
- * @returns {Array<{topic: string, position: string, description: string, context: string}>} - 配图主题列表
+ * @returns {Array<{topic: string, position: string, description: string, context: string, lineNumber: number, isPlaceholder: boolean}>}
  */
 function extractImageTopics(markdown, maxImages = 3) {
   const topics = [];
@@ -124,67 +271,58 @@ function extractImageTopics(markdown, maxImages = 3) {
   const titleMatch = markdown.match(/^#\s+(.+)$/m);
   const title = titleMatch ? titleMatch[1] : "";
 
-  // 提取所有二级标题作为潜在的配图位置
-  const h2Matches = [...markdown.matchAll(/^##\s+(.+)$/gm)];
+  // 先检查是否有占位符
+  const placeholders = parsePlaceholders(markdown);
 
-  // 提取关键段落（加粗文字通常是重点）
-  const strongMatches = [...markdown.matchAll(/\*\*([^*]+)\*\*/g)];
-  const keyPoints = strongMatches.map((m) => m[1]).slice(0, 5);
+  if (placeholders.length > 0) {
+    // 使用占位符
+    console.log(`发现 ${placeholders.length} 个配图占位符`);
 
-  // 提取文章前200字作为上下文
-  const contextText = markdown
-    .replace(/^#.*$/gm, "")
-    .replace(/[#*\[\]()]/g, "")
-    .substring(0, 200);
+    for (let i = 0; i < Math.min(placeholders.length, maxImages); i++) {
+      const ph = placeholders[i];
 
-  // 生成配图主题
-  if (h2Matches.length > 0 && topics.length < maxImages) {
-    // 第一张：开头引入图
-    topics.push({
-      topic: title || "文章主题",
-      position: "开头",
-      description: `文章开头引入图，主题是"${title}"，风格简洁现代，吸引读者注意力`,
-      context: contextText,
-    });
-  }
+      // 获取占位符附近的上下文
+      const lines = markdown.split("\n");
+      const contextStart = Math.max(0, ph.lineNumber - 5);
+      const contextEnd = Math.min(lines.length, ph.lineNumber + 5);
+      const context = lines.slice(contextStart, contextEnd).join("\n").replace(/[#*\[\]()]/g, "").substring(0, 200);
 
-  // 根据二级标题生成配图
-  for (let i = 0; i < h2Matches.length && topics.length < maxImages; i++) {
-    const h2Title = h2Matches[i][1];
-    // 获取该标题后的一段内容作为上下文
-    const h2Index = markdown.indexOf(`## ${h2Title}`);
-    const sectionContext = markdown
-      .substring(h2Index, h2Index + 300)
-      .replace(/[#*\[\]()]/g, "");
-
-    if (topics.length === 1) {
       topics.push({
-        topic: h2Title,
-        position: "核心论点",
-        description: `核心论点配图，主题是"${h2Title}"，可以是信息图或概念图`,
-        context: sectionContext,
+        topic: ph.description,
+        position: `占位符${ph.index}`,
+        description: ph.description,
+        context: context,
         articleTitle: title,
-      });
-    } else if (topics.length === 2 && maxImages >= 3) {
-      topics.push({
-        topic: h2Title,
-        position: "案例/结尾",
-        description: `案例说明或结尾配图，主题是"${h2Title}"，风格与文章协调`,
-        context: sectionContext,
-        articleTitle: title,
+        lineNumber: ph.lineNumber,
+        isPlaceholder: true,
+        originalLine: ph.originalLine,
       });
     }
-  }
+  } else {
+    // 自动计算均匀分布位置
+    console.log(`未发现占位符，自动计算均匀分布位置`);
 
-  // 如果主题不够，用关键点补充
-  for (let i = 0; i < keyPoints.length && topics.length < maxImages; i++) {
-    topics.push({
-      topic: keyPoints[i],
-      position: `关键点${i + 1}`,
-      description: `关键观点配图，主题是"${keyPoints[i]}"`,
-      context: contextText,
-      articleTitle: title,
-    });
+    const positions = calculateEvenDistribution(markdown, maxImages);
+
+    for (let i = 0; i < positions.length; i++) {
+      const pos = positions[i];
+
+      // 获取该位置附近的上下文
+      const lines = markdown.split("\n");
+      const contextStart = Math.max(0, pos.lineNumber - 5);
+      const contextEnd = Math.min(lines.length, pos.lineNumber + 5);
+      const context = lines.slice(contextStart, contextEnd).join("\n").replace(/[#*\[\]()]/g, "").substring(0, 200);
+
+      topics.push({
+        topic: pos.context,
+        position: `位置${i + 1}`,
+        description: `配图${i + 1}，位于"${pos.context}"附近`,
+        context: context,
+        articleTitle: title,
+        lineNumber: pos.lineNumber,
+        isPlaceholder: false,
+      });
+    }
   }
 
   return topics;
@@ -222,7 +360,7 @@ function generateImagePrompt(topicInfo) {
  * @param {string} markdown - Markdown文章内容
  * @param {number} maxImages - 最大配图数量（默认3张）
  * @param {string} tempDir - 临时文件目录
- * @returns {Promise<Array<{url: string, position: string}>>} - 配图URL列表
+ * @returns {Promise<Array<{url: string, position: string, lineNumber: number, isPlaceholder: boolean}>>}
  */
 async function generateArticleImages(
   markdown,
@@ -257,7 +395,7 @@ async function generateArticleImages(
       const tempFilePath = path.join(tempDir, tempFileName);
       fs.writeFileSync(tempFilePath, imageBuffer);
 
-      // 上传到七牛云
+      // 上传到图床
       const fileName = generateFileName("article", ".png");
       const imageUrl = await uploadToQiniu(tempFilePath, fileName);
 
@@ -268,6 +406,9 @@ async function generateArticleImages(
         url: imageUrl,
         position: topicInfo.position,
         topic: topicInfo.topic,
+        lineNumber: topicInfo.lineNumber,
+        isPlaceholder: topicInfo.isPlaceholder,
+        originalLine: topicInfo.originalLine,
       });
 
       console.log(`第 ${i + 1} 张配图生成成功: ${imageUrl}`);
@@ -282,7 +423,7 @@ async function generateArticleImages(
 /**
  * 在Markdown中插入配图
  * @param {string} markdown - 原始Markdown内容
- * @param {Array<{url: string, position: string}>} images - 配图信息列表
+ * @param {Array<{url: string, lineNumber: number, isPlaceholder: boolean, originalLine: string}>} images - 配图信息列表
  * @returns {string} - 插入配图后的Markdown
  */
 function insertImagesIntoMarkdown(markdown, images) {
@@ -290,35 +431,29 @@ function insertImagesIntoMarkdown(markdown, images) {
     return markdown;
   }
 
-  let result = markdown;
-  const lines = result.split("\n");
-  const insertPositions = [];
+  let lines = markdown.split("\n");
 
-  // 找到所有二级标题的位置
-  const h2Positions = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].match(/^##\s+/)) {
-      h2Positions.push(i);
+  // 按行号从大到小排序，从后往前插入避免索引偏移
+  const sortedImages = [...images].sort((a, b) => b.lineNumber - a.lineNumber);
+
+  for (const img of sortedImages) {
+    const imageMarkdown = `\n![${img.topic}](${img.url})\n`;
+
+    if (img.isPlaceholder && img.originalLine) {
+      // 替换占位符
+      const placeholderIndex = lines.findIndex(line => line === img.originalLine);
+      if (placeholderIndex !== -1) {
+        lines[placeholderIndex] = imageMarkdown;
+      }
+    } else {
+      // 在计算的位置插入
+      if (img.lineNumber < lines.length) {
+        lines.splice(img.lineNumber + 1, 0, imageMarkdown);
+      } else {
+        lines.push(imageMarkdown);
+      }
     }
   }
-
-  // 根据图片数量选择插入位置
-  // 第1张：第1个二级标题后
-  // 第2张：第2个二级标题后（如果有）
-  // 第3张：第3个二级标题后（如果有）
-  for (let i = 0; i < Math.min(images.length, h2Positions.length); i++) {
-    insertPositions.push({
-      index: h2Positions[i] + 1,
-      imageIndex: i,
-    });
-  }
-
-  // 从后往前插入，避免索引偏移
-  insertPositions.reverse().forEach((pos) => {
-    const img = images[pos.imageIndex];
-    const imageMarkdown = `\n![${img.topic}](${img.url})\n`;
-    lines.splice(pos.index, 0, imageMarkdown);
-  });
 
   return lines.join("\n");
 }
@@ -327,4 +462,6 @@ module.exports = {
   generateArticleImages,
   insertImagesIntoMarkdown,
   extractImageTopics,
+  parsePlaceholders,
+  calculateEvenDistribution,
 };
